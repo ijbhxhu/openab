@@ -1,5 +1,32 @@
 # LINE Setup
 
+## Guided setup (recommended)
+
+Run the interactive wizard from the repository root:
+
+```bash
+cargo run --no-default-features --features line -- setup --platform line
+```
+
+The wizard validates the channel access token, writes a `config.toml` that does
+not contain LINE credentials, and creates a separate credential file for the
+selected Local, Docker, or Kubernetes deployment target. On Unix, the
+credential file is created with mode `0600`.
+
+You can also provide a public HTTPS webhook URL for the wizard to register and
+test through the LINE Messaging API:
+
+```bash
+cargo run --no-default-features --features line -- setup \
+  --platform line \
+  --webhook-url https://example.com/webhook/line
+```
+
+For Kubernetes, the generated env file is intended for `kubectl create secret
+--from-env-file`; deploy `charts/openab-line` with its `existingSecret` value.
+Delete the generated credential file after importing it into your secret
+manager or Kubernetes Secret.
+
 
 > **Unified Mode (v0.9.0+):** The OAB binary now embeds the line adapter directly. Set `LINE_CHANNEL_SECRET` as an env var — no separate gateway container or `[gateway]` config needed. See [Telegram docs](telegram.md#unified-mode-recommended) for the pattern.
 

@@ -81,6 +81,15 @@ enum Commands {
         /// Output file path for generated config (default: config.toml)
         #[arg(short, long)]
         output: Option<String>,
+        /// Messaging platform to configure (prompts when omitted)
+        #[arg(long, value_enum)]
+        platform: Option<setup::SetupPlatform>,
+        /// Path for the generated LINE credential artifact
+        #[arg(long, value_name = "PATH")]
+        secrets_output: Option<String>,
+        /// Public HTTPS LINE webhook URL to register and test
+        #[arg(long, value_name = "URL", requires = "platform")]
+        webhook_url: Option<String>,
     },
     /// Internal: AgentCore WebSocket shell bridge (ACP↔WebSocket)
     #[cfg(feature = "agentcore")]
@@ -143,8 +152,18 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(Commands::Run { config: None });
 
     let config_arg = match cmd {
-        Commands::Setup { output } => {
-            setup::run_setup(output.map(PathBuf::from))?;
+        Commands::Setup {
+            output,
+            platform,
+            secrets_output,
+            webhook_url,
+        } => {
+            setup::run_setup(
+                output.map(PathBuf::from),
+                platform,
+                secrets_output.map(PathBuf::from),
+                webhook_url,
+            )?;
             return Ok(());
         }
         #[cfg(feature = "agentcore")]
@@ -1255,7 +1274,43 @@ mod tests {
     #[test]
     fn cli_setup_subcommand() {
         let cli = Cli::try_parse_from(["openab", "setup"]).unwrap();
-        assert!(matches!(cli.command.unwrap(), Commands::Setup { .. }));
+        assert!(matches!(
+            cli.command.unwrap(),
+            Commands::Setup {
+                output: None,
+                platform: None,
+                secrets_output: None,
+                webhook_url: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_setup_line_options() {
+        let cli = Cli::try_parse_from([
+            "openab",
+            "setup",
+            "--platform",
+            "line",
+            "--output",
+            "line.toml",
+            "--secrets-output",
+            "line.env",
+            "--webhook-url",
+            "https://bot.example.com/webhook/line",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command.unwrap(),
+            Commands::Setup {
+                output: Some(output),
+                platform: Some(setup::SetupPlatform::Line),
+                secrets_output: Some(secrets),
+                webhook_url: Some(url),
+            } if output == "line.toml"
+                && secrets == "line.env"
+                && url == "https://bot.example.com/webhook/line"
+        ));
     }
 
     #[test]

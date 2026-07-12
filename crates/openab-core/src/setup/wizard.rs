@@ -1,10 +1,130 @@
 //! Interactive setup wizard TUI and Discord API client.
 
+use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::setup::config::{generate_config, mask_bot_token};
+use crate::setup::config::{
+    generate_config, generate_line_config, generate_line_credentials, mask_bot_token,
+    LineCredentialFormat,
+};
 use crate::setup::validate::{validate_bot_token, validate_channel_id};
+
+const LINE_API_BASE: &str = "https://api.line.me";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SetupPlatform {
+    Discord,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeploymentTarget {
+    Local,
+    Docker,
+    Kubernetes,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LineBotInfo {
+    #[serde(rename = "userId")]
+    user_id: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LineWebhookTest {
+    success: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    detail: String,
+}
+
+struct LineClient {
+    token: String,
+    api_base: String,
+    http: reqwest::blocking::Client,
+}
+
+impl LineClient {
+    fn new(token: &str) -> anyhow::Result<Self> {
+        Self::with_api_base(token, LINE_API_BASE)
+    }
+
+    fn with_api_base(token: &str, api_base: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            token: token.to_string(),
+            api_base: api_base.trim_end_matches('/').to_string(),
+            http: reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?,
+        })
+    }
+
+    fn verify_token(&self) -> anyhow::Result<LineBotInfo> {
+        let response = self
+            .http
+            .get(format!("{}/v2/bot/info", self.api_base))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| anyhow::anyhow!("failed to call LINE bot info API: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("LINE access token verification failed: HTTP {status}");
+        }
+        response
+            .json()
+            .map_err(|e| anyhow::anyhow!("invalid LINE bot info response: {e}"))
+    }
+
+    fn set_and_test_webhook(&self, webhook_url: &str) -> anyhow::Result<()> {
+        let parsed = reqwest::Url::parse(webhook_url)
+            .map_err(|e| anyhow::anyhow!("invalid LINE webhook URL: {e}"))?;
+        if parsed.scheme() != "https" && self.api_base == LINE_API_BASE {
+            anyhow::bail!("LINE webhook URL must use HTTPS");
+        }
+
+        let response = self
+            .http
+            .put(format!("{}/v2/bot/channel/webhook/endpoint", self.api_base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "endpoint": webhook_url }))
+            .send()
+            .map_err(|e| anyhow::anyhow!("failed to set LINE webhook: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            anyhow::bail!("LINE webhook registration failed: HTTP {status}: {body}");
+        }
+
+        let response = self
+            .http
+            .post(format!("{}/v2/bot/channel/webhook/test", self.api_base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "endpoint": webhook_url }))
+            .send()
+            .map_err(|e| anyhow::anyhow!("failed to test LINE webhook: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            anyhow::bail!("LINE webhook test failed: HTTP {status}: {body}");
+        }
+        let result: LineWebhookTest = response
+            .json()
+            .map_err(|e| anyhow::anyhow!("invalid LINE webhook test response: {e}"))?;
+        if !result.success {
+            let reason = if result.detail.is_empty() {
+                result.reason
+            } else {
+                format!("{}: {}", result.reason, result.detail)
+            };
+            anyhow::bail!("LINE could not reach the webhook endpoint: {reason}");
+        }
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Color codes (ANSI)
@@ -371,7 +491,7 @@ fn section_channels(client: &DiscordClient) -> anyhow::Result<Vec<String>> {
 // Section 3: Agent Configuration
 // ---------------------------------------------------------------------------
 
-fn section_agent() -> (String, String, bool) {
+fn section_agent() -> (String, String, DeploymentTarget) {
     println!();
     cprintln!(C.bold, "--- Step 3: Agent Configuration ---");
     println!();
@@ -392,13 +512,17 @@ fn section_agent() -> (String, String, bool) {
     let idx = prompt_choice("  Select agent:", &choices);
     let agent = choices[idx];
 
-    let deploy_choices = ["Local (current directory)", "Docker / k8s"];
+    let deploy_choices = ["Local (current directory)", "Docker", "Kubernetes / Helm"];
     let deploy_idx = prompt_choice("  Deployment target:", &deploy_choices);
-    let is_local = deploy_idx == 0;
-    let default_dir = match (is_local, agent) {
-        (true, _) => ".",
-        (false, "kiro") => "/home/agent",
-        (false, _) => "/home/node",
+    let target = match deploy_idx {
+        0 => DeploymentTarget::Local,
+        1 => DeploymentTarget::Docker,
+        _ => DeploymentTarget::Kubernetes,
+    };
+    let default_dir = match (target, agent) {
+        (DeploymentTarget::Local, _) => ".",
+        (_, "kiro") => "/home/agent",
+        (_, _) => "/home/node",
     };
 
     let working_dir = prompt_default("  Working directory", default_dir);
@@ -406,7 +530,31 @@ fn section_agent() -> (String, String, bool) {
     cprintln!(C.green, "  Agent: {} | Working dir: {}", agent, working_dir);
     println!();
 
-    (agent.to_string(), working_dir, is_local)
+    (agent.to_string(), working_dir, target)
+}
+
+fn section_line_guide() {
+    print_box(&[
+        "LINE Bot Setup Guide",
+        "",
+        "1. Open https://developers.line.biz/console/",
+        "2. Create or select a Messaging API channel",
+        "3. Basic settings -> copy Channel secret",
+        "4. Messaging API -> issue Channel access token",
+        "5. Disable LINE auto-reply messages",
+        "",
+        "The wizard validates the access token and keeps both credentials",
+        "outside config.toml.",
+    ]);
+}
+
+fn parse_csv(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +605,48 @@ fn section_preview_and_save(config_content: &str, output_path: &PathBuf) -> anyh
     Ok(())
 }
 
+fn write_secret_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn default_line_secret_path(config_path: &Path, target: DeploymentTarget) -> PathBuf {
+    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let filename = match target {
+        DeploymentTarget::Kubernetes => "line-credentials.env",
+        DeploymentTarget::Local | DeploymentTarget::Docker => ".env.openab-line",
+    };
+    parent.join(filename)
+}
+
+fn save_line_credentials(path: &Path, content: &str) -> anyhow::Result<bool> {
+    if path.exists() && !prompt_yes_no("  Credential file exists. Overwrite?", false) {
+        cprintln!(C.yellow, "  Credential file was not changed.");
+        return Ok(false);
+    }
+    write_secret_file(path, content)?;
+    cprintln!(
+        C.green,
+        "OK LINE credentials saved securely to {}",
+        path.display()
+    );
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Non-interactive guidance
 // ---------------------------------------------------------------------------
@@ -495,12 +685,12 @@ fn print_noninteractive_guide() {
 // Next steps printer
 // ---------------------------------------------------------------------------
 
-fn print_next_steps(agent: &str, output_path: &Path, is_local: bool) {
+fn print_discord_next_steps(agent: &str, output_path: &Path, target: DeploymentTarget) {
     println!();
     cprintln!(C.bold, "--- Next Steps ---");
     println!();
 
-    if is_local {
+    if target == DeploymentTarget::Local {
         match agent {
             "kiro" => {
                 cprintln!(
@@ -536,7 +726,7 @@ fn print_next_steps(agent: &str, output_path: &Path, is_local: bool) {
         println!();
         cprintln!(C.green, "  3. Run the bot:");
         println!("       cargo run -- run {}", output_path.display());
-    } else {
+    } else if target == DeploymentTarget::Kubernetes {
         cprintln!(
             C.cyan,
             "  Docker image already bundles the agent CLI and ACP adapter."
@@ -570,7 +760,78 @@ fn print_next_steps(agent: &str, output_path: &Path, is_local: bool) {
         }
         println!();
         cprintln!(C.green, "  See README for full Helm options.");
+    } else {
+        cprintln!(
+            C.cyan,
+            "  Run the bundled image with your generated config:"
+        );
+        println!(
+            "       docker run --rm -v \"{}:/etc/openab/config.toml:ro\" ghcr.io/openabdev/openab-{}:latest",
+            output_path.display(),
+            agent
+        );
     }
+    println!();
+}
+
+fn print_line_next_steps(
+    agent: &str,
+    output_path: &Path,
+    secret_path: &Path,
+    target: DeploymentTarget,
+    webhook_url: Option<&str>,
+) {
+    println!();
+    cprintln!(C.bold, "--- Next Steps ---");
+    println!();
+
+    match target {
+        DeploymentTarget::Local => {
+            cprintln!(C.cyan, "  1. Load the LINE credentials:");
+            println!("       set -a; . {}; set +a", secret_path.display());
+            cprintln!(C.cyan, "  2. Run OpenAB with LINE support:");
+            println!(
+                "       cargo run --features line -- run {}",
+                output_path.display()
+            );
+        }
+        DeploymentTarget::Docker => {
+            cprintln!(C.cyan, "  Run the unified image with the generated files:");
+            println!("       docker run --rm -p 8080:8080 \\");
+            println!("         --env-file {} \\", secret_path.display());
+            println!(
+                "         -v \"{}:/etc/openab/config.toml:ro\" \\",
+                output_path.display()
+            );
+            println!("         ghcr.io/openabdev/openab-{agent}:latest");
+        }
+        DeploymentTarget::Kubernetes => {
+            cprintln!(C.cyan, "  1. Import credentials into Kubernetes:");
+            println!("       kubectl create namespace openab --dry-run=client -o yaml | kubectl apply -f -");
+            println!("       kubectl create secret generic openab-line-credentials \\");
+            println!(
+                "         --namespace openab --from-env-file={} \\",
+                secret_path.display()
+            );
+            println!("         --dry-run=client -o yaml | kubectl apply -f -");
+            cprintln!(C.cyan, "  2. Install the LINE chart:");
+            println!("       helm upgrade --install openab-line ./charts/openab-line \\");
+            println!("         --namespace openab --set existingSecret=openab-line-credentials");
+        }
+    }
+
+    println!();
+    if webhook_url.is_none() {
+        cprintln!(
+            C.yellow,
+            "  Configure the public HTTPS URL after deployment: /webhook/line"
+        );
+    }
+    cprintln!(
+        C.yellow,
+        "  Delete {} after importing it into your deployment secret store.",
+        secret_path.display()
+    );
     println!();
 }
 
@@ -578,27 +839,7 @@ fn print_next_steps(agent: &str, output_path: &Path, is_local: bool) {
 // Main wizard entry point
 // ---------------------------------------------------------------------------
 
-pub fn run_setup(output_path: Option<PathBuf>) -> anyhow::Result<()> {
-    if !is_interactive() {
-        print_noninteractive_guide();
-        return Ok(());
-    }
-
-    println!();
-    cprintln!(
-        C.magenta,
-        "============================================================"
-    );
-    cprintln!(
-        C.magenta,
-        "           OpenAB Interactive Setup Wizard                  "
-    );
-    cprintln!(
-        C.magenta,
-        "============================================================"
-    );
-
-    // Step 1: Discord Guide + Token
+fn run_discord_setup(output_path: Option<PathBuf>) -> anyhow::Result<()> {
     section_discord_guide();
     println!();
     let bot_token = prompt_password("  Bot Token (or press Enter to skip)");
@@ -642,7 +883,7 @@ pub fn run_setup(output_path: Option<PathBuf>) -> anyhow::Result<()> {
     };
 
     // Step 3: Agent
-    let (agent, working_dir, is_local) = section_agent();
+    let (agent, working_dir, target) = section_agent();
 
     // Step 4: Pool
     let (max_sessions, ttl_hours) = section_pool();
@@ -661,7 +902,307 @@ pub fn run_setup(output_path: Option<PathBuf>) -> anyhow::Result<()> {
     let output_path = output_path.unwrap_or_else(|| PathBuf::from("config.toml"));
     section_preview_and_save(&config_content, &output_path)?;
 
-    print_next_steps(&agent, &output_path, is_local);
+    print_discord_next_steps(&agent, &output_path, target);
 
     Ok(())
+}
+
+fn run_line_setup(
+    output_path: Option<PathBuf>,
+    secrets_output: Option<PathBuf>,
+    webhook_url: Option<String>,
+) -> anyhow::Result<()> {
+    section_line_guide();
+    println!();
+    let channel_secret = prompt_password("  LINE Channel secret");
+    let channel_access_token = prompt_password("  LINE Channel access token");
+    // Validate shape before making any network call or writing files.
+    generate_line_credentials(
+        &channel_secret,
+        &channel_access_token,
+        LineCredentialFormat::Environment,
+    )?;
+
+    let client = LineClient::new(&channel_access_token)?;
+    print!("  Verifying token with LINE API... ");
+    io::stdout().flush().ok();
+    let bot = client.verify_token()?;
+    cprintln!(
+        C.green,
+        "OK Logged in as {} ({})",
+        bot.display_name,
+        bot.user_id
+    );
+
+    println!();
+    let allow_all_users = prompt_yes_no(
+        "  Allow all LINE users? Only use this for development",
+        false,
+    );
+    let allowed_users = if allow_all_users {
+        Vec::new()
+    } else {
+        parse_csv(&prompt(
+            "  Allowed LINE user IDs, comma-separated (empty = deny all)",
+        ))
+    };
+    if !allow_all_users && allowed_users.is_empty() {
+        cprintln!(
+            C.yellow,
+            "  LINE is configured deny-all. Add a user ID before expecting replies."
+        );
+    }
+
+    let (agent, working_dir, target) = section_agent();
+    let (max_sessions, ttl_hours) = section_pool();
+    let config_content = generate_line_config(
+        allow_all_users,
+        allowed_users,
+        &agent,
+        &working_dir,
+        max_sessions,
+        ttl_hours,
+    );
+
+    let output_path = output_path.unwrap_or_else(|| PathBuf::from("config.toml"));
+    section_preview_and_save(&config_content, &output_path)?;
+
+    let secret_format = if target == DeploymentTarget::Kubernetes {
+        LineCredentialFormat::KubernetesSecret
+    } else {
+        LineCredentialFormat::Environment
+    };
+    let credential_content =
+        generate_line_credentials(&channel_secret, &channel_access_token, secret_format)?;
+    let secret_path =
+        secrets_output.unwrap_or_else(|| default_line_secret_path(&output_path, target));
+    if !save_line_credentials(&secret_path, &credential_content)? {
+        return Ok(());
+    }
+
+    let webhook_url = webhook_url.or_else(|| {
+        let entered =
+            prompt("  Public LINE webhook URL (HTTPS; press Enter to configure after deployment)");
+        (!entered.is_empty()).then_some(entered)
+    });
+    if let Some(ref url) = webhook_url {
+        print!("  Registering and testing LINE webhook... ");
+        io::stdout().flush().ok();
+        match client.set_and_test_webhook(url) {
+            Ok(()) => cprintln!(C.green, "OK {}", url),
+            Err(error) => cprintln!(
+                C.yellow,
+                "WARNING: webhook setup did not complete: {}",
+                error
+            ),
+        }
+    }
+
+    print_line_next_steps(
+        &agent,
+        &output_path,
+        &secret_path,
+        target,
+        webhook_url.as_deref(),
+    );
+
+    Ok(())
+}
+
+pub fn run_setup(
+    output_path: Option<PathBuf>,
+    platform: Option<SetupPlatform>,
+    secrets_output: Option<PathBuf>,
+    webhook_url: Option<String>,
+) -> anyhow::Result<()> {
+    if !is_interactive() {
+        print_noninteractive_guide();
+        return Ok(());
+    }
+
+    println!();
+    cprintln!(
+        C.magenta,
+        "============================================================"
+    );
+    cprintln!(
+        C.magenta,
+        "           OpenAB Interactive Setup Wizard                  "
+    );
+    cprintln!(
+        C.magenta,
+        "============================================================"
+    );
+
+    let platform = platform.unwrap_or_else(|| {
+        let choices = ["Discord", "LINE"];
+        match prompt_choice("Select messaging platform:", &choices) {
+            0 => SetupPlatform::Discord,
+            _ => SetupPlatform::Line,
+        }
+    });
+
+    if platform == SetupPlatform::Discord && (secrets_output.is_some() || webhook_url.is_some()) {
+        anyhow::bail!("--secrets-output and --webhook-url are only valid for LINE setup");
+    }
+
+    match platform {
+        SetupPlatform::Discord => run_discord_setup(output_path),
+        SetupPlatform::Line => run_line_setup(output_path, secrets_output, webhook_url),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn mock_http_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            let request_text = String::from_utf8_lossy(&request);
+                            let Some(header_end) = request_text.find("\r\n\r\n") else {
+                                continue;
+                            };
+                            let content_length = request_text[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(error) => panic!("mock server read failed: {error}"),
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                let _ = sender.send(String::from_utf8(request).unwrap());
+            }
+        });
+        (format!("http://{address}"), receiver)
+    }
+
+    #[test]
+    fn parse_csv_trims_and_drops_empty_values() {
+        assert_eq!(parse_csv(" U1, U2 ,,"), vec!["U1", "U2"]);
+    }
+
+    #[test]
+    fn line_client_verifies_token_with_bearer_auth() {
+        let (base, requests) = mock_http_server(vec![(
+            "200 OK",
+            r#"{"userId":"Ubot","displayName":"OpenAB LINE"}"#,
+        )]);
+        let client = LineClient::with_api_base("line-token", &base).unwrap();
+        let bot = client.verify_token().unwrap();
+        assert_eq!(bot.user_id, "Ubot");
+        assert_eq!(bot.display_name, "OpenAB LINE");
+        let request = requests.recv().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v2/bot/info "));
+        assert!(request.contains("authorization: bearer line-token"));
+    }
+
+    #[test]
+    fn line_client_rejects_invalid_token() {
+        let (base, _) = mock_http_server(vec![("401 Unauthorized", r#"{"message":"invalid"}"#)]);
+        let client = LineClient::with_api_base("bad-token", &base).unwrap();
+        let error = client.verify_token().unwrap_err();
+        assert!(error.to_string().contains("401"));
+    }
+
+    #[test]
+    fn line_client_sets_and_tests_webhook() {
+        let (base, requests) = mock_http_server(vec![
+            ("200 OK", "{}"),
+            ("200 OK", r#"{"success":true,"reason":"OK","detail":""}"#),
+        ]);
+        let client = LineClient::with_api_base("line-token", &base).unwrap();
+        client
+            .set_and_test_webhook("http://127.0.0.1/webhook/line")
+            .unwrap();
+
+        let set_request = requests.recv().unwrap();
+        assert!(set_request.starts_with("PUT /v2/bot/channel/webhook/endpoint "));
+        assert!(set_request.contains(r#"{"endpoint":"http://127.0.0.1/webhook/line"}"#));
+        let test_request = requests.recv().unwrap();
+        assert!(test_request.starts_with("POST /v2/bot/channel/webhook/test "));
+        assert!(test_request.contains(r#"{"endpoint":"http://127.0.0.1/webhook/line"}"#));
+    }
+
+    #[test]
+    fn line_client_surfaces_webhook_test_reason() {
+        let (base, _) = mock_http_server(vec![
+            ("200 OK", "{}"),
+            (
+                "200 OK",
+                r#"{"success":false,"reason":"ERROR_STATUS_CODE","detail":"404"}"#,
+            ),
+        ]);
+        let client = LineClient::with_api_base("line-token", &base).unwrap();
+        let error = client
+            .set_and_test_webhook("http://127.0.0.1/webhook/line")
+            .unwrap_err();
+        assert!(error.to_string().contains("ERROR_STATUS_CODE: 404"));
+    }
+
+    #[test]
+    fn line_secret_filename_matches_deployment_target() {
+        let config = Path::new("generated/config.toml");
+        assert_eq!(
+            default_line_secret_path(config, DeploymentTarget::Local),
+            PathBuf::from("generated/.env.openab-line")
+        );
+        assert_eq!(
+            default_line_secret_path(config, DeploymentTarget::Kubernetes),
+            PathBuf::from("generated/line-credentials.env")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("line.env");
+        write_secret_file(&path, "LINE_CHANNEL_SECRET=secret\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

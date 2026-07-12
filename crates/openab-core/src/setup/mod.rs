@@ -9,4 +9,4 @@ mod config;
 mod validate;
 mod wizard;
 
-pub use wizard::run_setup;
+pub use wizard::{run_setup, SetupPlatform};
